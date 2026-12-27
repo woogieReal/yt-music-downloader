@@ -20,6 +20,85 @@ if sys.platform == 'darwin':
         os.environ['PATH'] = os.pathsep.join(paths)
 
 
+DEBUG_LOG_PATH = os.path.join('download', 'ytmd_debug.log')
+
+
+class YdlLogger:
+    """
+    yt-dlp 로그를 파일(download/ytmd_debug.log)에 전부 기록하고,
+    오류/경고는 print_func(TUI 로그 또는 콘솔)로도 출력한다.
+    quiet/ignoreerrors 설정 때문에 실패가 조용히 묻히는 것을 방지하기 위함.
+    """
+    def __init__(self, print_func=None):
+        self.print_func = print_func
+        os.makedirs(os.path.dirname(DEBUG_LOG_PATH), exist_ok=True)
+        self._file = open(DEBUG_LOG_PATH, 'a', encoding='utf-8')
+        from datetime import datetime
+        self._file.write(f"\n===== {datetime.now().isoformat()} =====\n")
+        self._file.flush()
+
+    def _write(self, level: str, msg: str):
+        try:
+            self._file.write(f"[{level}] {_strip_ansi(msg)}\n")
+            self._file.flush()
+        except Exception:
+            pass
+
+    def debug(self, msg):
+        # 진행률 출력은 로그 파일을 불필요하게 키우므로 제외
+        if msg.startswith('[download]') and '%' in msg:
+            return
+        self._write('DEBUG', msg)
+
+    def info(self, msg):
+        self._write('INFO', msg)
+
+    def warning(self, msg):
+        self._write('WARNING', msg)
+        if self.print_func:
+            self.print_func(f"[yellow]{_escape(_first_line(msg))}[/yellow]")
+
+    def error(self, msg):
+        self._write('ERROR', msg)
+        if self.print_func:
+            # verbose 모드에서는 traceback이 함께 오므로 화면엔 첫 줄만 표시 (전체는 로그 파일)
+            if msg.startswith('Traceback'):
+                return
+            self.print_func(f"[bold red]{_escape(_first_line(msg))}[/bold red]")
+
+    def close(self):
+        try:
+            self._file.close()
+        except Exception:
+            pass
+
+
+def _strip_ansi(msg) -> str:
+    return re.sub(r'\x1b\[[0-9;]*m', '', str(msg))
+
+
+def _first_line(msg) -> str:
+    lines = _strip_ansi(msg).strip().splitlines()
+    return lines[0] if lines else ''
+
+
+def _escape(msg: str) -> str:
+    from rich.markup import escape
+    return escape(str(msg))
+
+
+PLAYLIST_COVER_PATTERN = re.compile(r'^0+ - .+\.(jpe?g|png|webp)$', re.IGNORECASE)
+
+
+def is_playlist_cover_file(filename: str) -> bool:
+    """
+    플레이리스트 대표 썸네일 파일인지 판별한다.
+    yt-dlp는 playlist_index를 전체 트랙 수 자릿수로 0 패딩하므로
+    10곡 이상이면 "00 - ...", 100곡 이상이면 "000 - ..." 형태가 된다.
+    """
+    return bool(PLAYLIST_COVER_PATTERN.match(filename))
+
+
 class ID3TagPostProcessor(PostProcessor):
     def __init__(self, downloader=None, collector: Dict[str, Any] = None, print_func=None, update_tags_func=None, use_playlist_thumb=False, manual_meta: Dict[str, str] = None, custom_image_path: str = None):
         super().__init__(downloader)
@@ -105,9 +184,9 @@ class ID3TagPostProcessor(PostProcessor):
             if self.use_playlist_thumb and not custom_thumb_applied:
                 parent_dir = os.path.dirname(filepath)
                 playlist_thumb = None
-                # Look for "0 - ..." image files in the same directory
-                for f in os.listdir(parent_dir):
-                    if f.startswith('0 - ') and f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
+                # Look for playlist cover ("0 - ...", "00 - ..." 등) image files in the same directory
+                for f in sorted(os.listdir(parent_dir)):
+                    if is_playlist_cover_file(f):
                         playlist_thumb = os.path.join(parent_dir, f)
                         break
                 
@@ -143,6 +222,9 @@ class ID3TagPostProcessor(PostProcessor):
             
             # Collect for xattr (if collector provided)
             if self.collector is not None:
+                # 재시도 대상 판별을 위해 MP3 생성까지 완료된 영상 ID 기록
+                if info.get('id'):
+                    self.collector.setdefault('done_ids', set()).add(info['id'])
                 if artist:
                     self.collector['artists'].append(artist)
                 if year:
@@ -221,6 +303,51 @@ def get_js_challenge_opts() -> Dict[str, Any]:
     return opts
 
 
+MAX_RETRY_ATTEMPTS = 3
+
+
+def _retry_failed_items(url: str, info_dict: Dict[str, Any], base_opts: Dict[str, Any], collector: Dict[str, Any], run_ydl, print_func) -> None:
+    """
+    MP3 생성까지 완료되지 못한 항목만 골라 새 YoutubeDL 인스턴스로 재시도한다.
+
+    YouTube는 간헐적으로 세션(visitor) 단위로 스트림 URL에 403 Forbidden을 반환한다.
+    같은 인스턴스는 같은 세션을 계속 사용하므로 플레이리스트 전체가 실패하지만,
+    잠시 후 새 인스턴스(새 세션)로 다시 요청하면 대부분 정상 다운로드된다.
+    """
+    import time
+
+    is_playlist = 'entries' in info_dict
+    entries = list(info_dict.get('entries') or []) if is_playlist else [info_dict]
+    width = len(str(len(entries)))
+
+    for attempt in range(1, MAX_RETRY_ATTEMPTS + 1):
+        done = collector.get('done_ids', set())
+        failed = [(idx, e) for idx, e in enumerate(entries, 1) if e and e.get('id') and e['id'] not in done]
+        if not failed:
+            return
+
+        wait = 5 * attempt
+        print_func(f"[bold yellow]{len(failed)}개 항목 다운로드 실패 → {wait}초 후 재시도 ({attempt}/{MAX_RETRY_ATTEMPTS})[/bold yellow]")
+        time.sleep(wait)
+
+        opts = dict(base_opts)
+        if is_playlist:
+            opts['playlist_items'] = ','.join(str(idx) for idx, _ in failed)
+            # playlist_items 사용 시 yt-dlp 자동 자릿수 패딩이 달라지므로 첫 시도와 동일한 자릿수로 고정
+            # (yt-dlp가 실행 중 outtmpl을 {'default': ...} dict로 정규화하므로 둘 다 처리)
+            fix = lambda t: t.replace('%(playlist_index)s', f'%(playlist_index)0{width}d')
+            tmpl = opts['outtmpl']
+            opts['outtmpl'] = {k: fix(v) for k, v in tmpl.items()} if isinstance(tmpl, dict) else fix(tmpl)
+        run_ydl(opts)
+
+    done = collector.get('done_ids', set())
+    still_failed = [e for e in entries if e and e.get('id') and e['id'] not in done]
+    if still_failed:
+        print_func(f"[bold red]최종 실패 {len(still_failed)}개 (자세한 내용: {DEBUG_LOG_PATH})[/bold red]")
+        for e in still_failed:
+            print_func(f"[red]  - {_escape(e.get('title') or e.get('id'))}[/red]")
+
+
 def download_media(url: str, info_dict: Dict[str, Any], progress_manager=None, print_func=None, update_tags_func=None, use_playlist_thumb=False, manual_meta: Dict[str, str] = None, custom_image_path: str = None) -> None:
     """
     Download the media using the fetched info dictionary.
@@ -250,9 +377,15 @@ def download_media(url: str, info_dict: Dict[str, Any], progress_manager=None, p
     
     # We will pass progress hooks
     ydl_opts['progress_hooks'] = [progress_manager.yt_dlp_hook]
+
+    # 실패 원인 추적을 위한 로거 (파일 기록 + 오류/경고 화면 출력)
+    ydl_logger = YdlLogger(print_func=print_func)
+    ydl_opts['logger'] = ydl_logger
+    ydl_opts['verbose'] = True
+    ydl_opts['no_warnings'] = False
     
     # Collector for playlist-level metadata (xattr)
-    collector = {'artists': [], 'years': []}
+    collector = {'artists': [], 'years': [], 'done_ids': set()}
     
     local_custom_image_path = None
     is_temp_image = False
@@ -329,9 +462,13 @@ def download_media(url: str, info_dict: Dict[str, Any], progress_manager=None, p
 
     try:
         with progress_manager:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.add_post_processor(ID3TagPostProcessor(downloader=ydl, collector=collector, print_func=print_func, update_tags_func=update_tags_func, use_playlist_thumb=use_playlist_thumb, manual_meta=manual_meta, custom_image_path=local_custom_image_path), when='post_process')
-                ydl.download([url])
+            def run_ydl(opts):
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.add_post_processor(ID3TagPostProcessor(downloader=ydl, collector=collector, print_func=print_func, update_tags_func=update_tags_func, use_playlist_thumb=use_playlist_thumb, manual_meta=manual_meta, custom_image_path=local_custom_image_path), when='post_process')
+                    ydl.download([url])
+
+            run_ydl(ydl_opts)
+            _retry_failed_items(url, info_dict, ydl_opts, collector, run_ydl, print_func)
                 
         # After download, if it was a playlist, cleanup or update xattr
         if 'entries' in info_dict:
@@ -345,19 +482,20 @@ def download_media(url: str, info_dict: Dict[str, Any], progress_manager=None, p
             if os.path.isdir(root_dir):
                 import subprocess
                 import shutil
-                import glob
                 
                 if local_custom_image_path and os.path.exists(local_custom_image_path):
-                    for ext in ('*.jpg', '*.jpeg', '*.png', '*.webp'):
-                        for file in glob.glob(os.path.join(glob.escape(root_dir), f'0 - {ext}')):
+                    for f in os.listdir(root_dir):
+                        if is_playlist_cover_file(f):
                             try:
-                                os.remove(file)
+                                os.remove(os.path.join(root_dir, f))
                             except Exception:
                                 pass
                     _, custom_ext = os.path.splitext(local_custom_image_path)
                     if not custom_ext:
                         custom_ext = '.jpg'
-                    dest_path = os.path.join(root_dir, f'0 - cover{custom_ext}')
+                    # 트랙 파일과 같은 자릿수로 맞춤 (예: 14곡이면 "00 - cover.jpg")
+                    width = len(str(len(info_dict.get('entries') or [])))
+                    dest_path = os.path.join(root_dir, f"{'0' * width} - cover{custom_ext}")
                     try:
                         shutil.copy2(local_custom_image_path, dest_path)
                         if print_func:
@@ -396,6 +534,7 @@ def download_media(url: str, info_dict: Dict[str, Any], progress_manager=None, p
     except Exception as e:
         print_func(f"\n[bold red]Fatal Download Error: {e}[/bold red]")
     finally:
+        ydl_logger.close()
         if is_temp_image and local_custom_image_path:
             try:
                 if os.path.exists(local_custom_image_path):
